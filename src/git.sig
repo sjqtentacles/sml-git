@@ -131,17 +131,20 @@ sig
   structure Ref :
   sig
     datatype ref =
-        Direct of string             (* a 40-hex oid *)
+        Direct of string             (* an oid, see parse *)
       | Symbolic of string           (* a symref target, e.g. "refs/heads/main" *)
 
     (* Parse the contents of a single loose ref file (`refs/heads/main`,
-       `HEAD`, ...): either "ref: <target>" or a raw 40-hex oid, with
-       surrounding whitespace ignored. Raises `Git` on anything else. *)
+       `HEAD`, ...): either "ref: <target>" or a hex oid, with
+       surrounding whitespace ignored. As in git, whitespace and any text may
+       follow the oid, so FETCH_HEAD gives its first oid. The oid has 40 digits,
+       or 64 in a sha256 repository, and is returned in lower case. Raises `Git`
+       on anything else. *)
     val parse : string -> ref
 
     (* Parse a `packed-refs` file into (refname, oid) pairs. Comment lines and
        peeled-tag ("^<oid>") lines are skipped. Raises `Git` on a line without
-       a 40-hex oid and a name. *)
+       an oid (as for `parse`) and a name. *)
     val parsePacked : string -> (string * string) list
   end
 end

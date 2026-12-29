@@ -76,10 +76,12 @@ struct
         SOME r => if String.size r = 20 then r else raise Git "oid must be 20 bytes"
       | NONE => raise Git ("malformed oid hex: " ^ id)
   val rawToHex = Base16.encode
-  fun isOid s =
-    String.size s = 40
-    andalso CharVector.all
-              (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) s
+  (* An oid in a ref file, in lower case. Like git, takes digits of either case;
+     64 of them name an object of a sha256 repository. *)
+  fun refOid s =
+    if (String.size s = 40 orelse String.size s = 64)
+       andalso CharVector.all Char.isHexDigit s
+    then SOME (String.map Char.toLower s) else NONE
 
   (* ---- object framing / hashing ----------------------------------------- *)
 
@@ -557,8 +559,13 @@ struct
           case trim (String.extract (t, 4, NONE)) of
               "" => raise Git "ref: empty symref target"
             | target => Symbolic target
-        else if isOid t then Direct t
-        else raise Git "ref: neither a symref nor an oid"
+        else
+          (* git reads the oid and ignores what follows it after a space, as in
+             FETCH_HEAD *)
+          case refOid (Substring.string
+                         (Substring.takel (not o Char.isSpace) (Substring.full t))) of
+              SOME oid => Direct oid
+            | NONE => raise Git "ref: neither a symref nor an oid"
       end
 
     fun parsePacked s =
@@ -573,9 +580,9 @@ struct
                   ~1 => raise Git "packed-refs: line without a ref name"
                 | i =>
                     let
-                      val oid = String.substring (t, 0, i)
-                      val () = if isOid oid then ()
-                               else raise Git "packed-refs: malformed oid"
+                      val oid = case refOid (String.substring (t, 0, i)) of
+                                    SOME oid => oid
+                                  | NONE => raise Git "packed-refs: malformed oid"
                       val name = trim (String.extract (t, i + 1, NONE))
                     in (name, oid) :: acc end
           end
