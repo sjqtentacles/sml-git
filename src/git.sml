@@ -6,8 +6,8 @@
    sml-codec) for object ids and hex.
 
    Everything is byte-string in / byte-string out and deterministic. Integers
-   stay small (MLton's default Int is 32-bit), so the binary readers avoid any
-   value >= 2^31; 64-bit packfile offsets (packs > 2 GiB) are explicitly
+   stay small (MLton's default Int is 32-bit), so the binary readers reject any
+   value >= 2^31 with `Git` on both compilers; 64-bit packfile offsets (packs > 2 GiB) are explicitly
    rejected rather than silently overflowing. The one size field parsed from
    untrusted decimal ASCII (a loose object's header size) is parsed through
    arbitrary-precision IntInf and range-checked against the fixed 32-bit bound,
@@ -34,17 +34,32 @@ struct
 
   (* ---- byte / hex helpers ----------------------------------------------- *)
 
-  fun byte s i = Char.ord (String.sub (s, i))
+  (* Reads past the end of (untrusted) input raise `Git`, never `Subscript`. *)
+  fun byte s i =
+    if i < 0 orelse i >= String.size s then raise Git "unexpected end of input"
+    else Char.ord (String.sub (s, i))
 
-  (* big-endian unsigned reads. Only used on values that fit in a 32-bit Int
-     within this library's scope (counts, small sizes/offsets). *)
+  fun slice (s, i, n) =
+    if i < 0 orelse n < 0 orelse i > String.size s orelse n > String.size s - i
+    then raise Git "unexpected end of input"
+    else String.substring (s, i, n)
+
+  (* big-endian unsigned reads. A 32-bit value >= 2^31 does not fit MLton's
+     default Int, so it is rejected on both compilers. *)
   fun be16 s i = byte s i * 256 + byte s (i + 1)
   fun be32 s i =
-    byte s i * 16777216 + byte s (i + 1) * 65536
-    + byte s (i + 2) * 256 + byte s (i + 3)
+    if byte s i >= 128 then raise Git "32-bit value out of range"
+    else
+      byte s i * 16777216 + byte s (i + 1) * 65536
+      + byte s (i + 2) * 256 + byte s (i + 3)
 
-  (* b << n, for byte-sized b and small n; via Word to stay portable. *)
-  fun shl (b, n) = Word.toInt (Word.<< (Word.fromInt b, Word.fromInt n))
+  (* b << n, for byte-sized b; a result >= 2^31 raises `Git`. *)
+  fun shl (b, n) =
+    if b = 0 then 0
+    else if n > 30 then raise Git "integer out of range"
+    else
+      let val m = Word.toInt (Word.<< (0w1, Word.fromInt n))
+      in if b > 2147483647 div m then raise Git "integer out of range" else b * m end
 
   fun findChar (s, c, start) =
     let
@@ -79,7 +94,8 @@ struct
     | payload (Tag {object, typ, tag, tagger, message}) =
         String.concat
           [ "object ", object, "\n", "type ", typ, "\n", "tag ", tag, "\n"
-          , "tagger ", tagger, "\n", "\n", message ]
+          , if tagger = "" then "" else "tagger " ^ tagger ^ "\n"
+          , "\n", message ]
 
   fun serialize obj =
     let val p = payload obj
@@ -264,6 +280,8 @@ struct
         fun go (pos, v) =
           let
             val b = byte s pos
+            val () = if v > 16777214 then raise Git "pack: ofs-delta distance out of range"
+                     else ()
             val v' = (v + 1) * 128 + (b mod 128)
           in if b >= 128 then go (pos + 1, v') else (v', pos + 1) end
       in
@@ -274,8 +292,10 @@ struct
     fun applyDelta (base, delta) =
       let
         val dn = String.size delta
-        val (_, p1) = rdVarint (delta, 0)       (* source size  *)
-        val (_, p2) = rdVarint (delta, p1)      (* target size  *)
+        val (srcSize, p1) = rdVarint (delta, 0)
+        val (dstSize, p2) = rdVarint (delta, p1)
+        val () = if srcSize <> String.size base
+                 then raise Git "delta: source size mismatch" else ()
         fun loop (pos, acc) =
           if pos >= dn then String.concat (List.rev acc)
           else
@@ -293,13 +313,17 @@ struct
                     rd (0wx40, 16, rd (0wx20, 8, rd (0wx10, 0, (posO, 0))))
                   val cpSize = if cpSz0 = 0 then 65536 else cpSz0
                 in
-                  loop (posS, String.substring (base, cpOff, cpSize) :: acc)
+                  loop (posS, slice (base, cpOff, cpSize) :: acc)
                 end
               else if opc > 0 then
-                loop (pos + 1 + opc, String.substring (delta, pos + 1, opc) :: acc)
+                loop (pos + 1 + opc, slice (delta, pos + 1, opc) :: acc)
               else raise Git "delta: reserved zero opcode"
             end
-      in loop (p2, []) end
+        val result = loop (p2, [])
+      in
+        if String.size result = dstSize then result
+        else raise Git "delta: target size mismatch"
+      end
 
     fun sortInts xs =
       let
@@ -313,6 +337,7 @@ struct
         val () =
           if String.size pack < 12 orelse String.substring (pack, 0, 4) <> "PACK"
           then raise Git "pack: bad signature" else ()
+        val () = if String.size pack < 32 then raise Git "pack: truncated" else ()
         val version = be32 pack 4
         val () = if version <> 2 then raise Git "pack: unsupported version" else ()
         val nObj = be32 pack 8
@@ -327,9 +352,15 @@ struct
         val () = if be32 idx 4 <> 2 then raise Git "idx: unsupported version" else ()
         val n = be32 idx (8 + 255 * 4)            (* fanout[255] = object count *)
         val oidBase = 8 + 256 * 4
+        (* each object takes 20 (oid) + 4 (crc) + 4 (offset) bytes; checking the
+           count first also keeps the table offsets below from overflowing. *)
+        val () = if n > (String.size idx - oidBase) div 28
+                 then raise Git "idx: truncated" else ()
+        val () = if n <> nObj
+                 then raise Git "pack: object count differs from idx" else ()
         val crcBase = oidBase + n * 20
         val offBase = crcBase + n * 4
-        fun idxOid i = rawToHex (String.substring (idx, oidBase + i * 20, 20))
+        fun idxOid i = rawToHex (slice (idx, oidBase + i * 20, 20))
         fun idxOff i =
           (* high bit set => index into the 8-byte large-offset table, which
              only occurs for packs > 2 GiB (not representable in a 32-bit Int
@@ -358,39 +389,52 @@ struct
             | NONE => raise Git "pack: offset has no oid in idx"
 
         fun inflateRegion (a, b) =
-          case Zlib.inflateZlib (String.substring (pack, a, b - a)) of
+          case Zlib.inflateZlib (slice (pack, a, b - a)) of
               SOME x => x
             | NONE => raise Git "pack: zlib inflate failed"
 
         val memo = ref ([] : (int * (string * string)) list)
 
-        fun resolveOff off =
+        (* `active` holds the offsets whose reconstruction is in progress; a
+           delta chain that comes back to one of them would never end. *)
+        fun resolveOff active off =
           case List.find (fn (k, _) => k = off) (!memo) of
               SOME (_, r) => r
-            | NONE => let val r = reconstruct off
-                      in memo := (off, r) :: !memo; r end
+            | NONE =>
+                if List.exists (fn k => k = off) active
+                then raise Git "pack: delta cycle"
+                else let val r = reconstruct (off :: active) off
+                     in memo := (off, r) :: !memo; r end
 
-        and reconstruct off =
+        and reconstruct active off =
           let
-            val (typ, _, dataStart) = rdObjHeader (pack, off)
+            val (typ, size, dataStart) = rdObjHeader (pack, off)
             val rend = nextOffset off
+            fun inflateSized start =
+              let val data = inflateRegion (start, rend)
+              in
+                if String.size data = size then data
+                else raise Git "pack: object size mismatch"
+              end
           in
             case typ of
-                1 => ("commit", inflateRegion (dataStart, rend))
-              | 2 => ("tree",   inflateRegion (dataStart, rend))
-              | 3 => ("blob",   inflateRegion (dataStart, rend))
-              | 4 => ("tag",    inflateRegion (dataStart, rend))
+                1 => ("commit", inflateSized dataStart)
+              | 2 => ("tree",   inflateSized dataStart)
+              | 3 => ("blob",   inflateSized dataStart)
+              | 4 => ("tag",    inflateSized dataStart)
               | 6 =>
                   let
                     val (neg, p) = rdOfs (pack, dataStart)
-                    val delta = inflateRegion (p, rend)
-                    val (bt, bp) = resolveOff (off - neg)
+                    val delta = inflateSized p
+                    val baseOff = off - neg
+                    val _ = oidOfOff baseOff      (* must be an object start *)
+                    val (bt, bp) = resolveOff active baseOff
                   in (bt, applyDelta (bp, delta)) end
               | 7 =>
                   let
-                    val baseOid = rawToHex (String.substring (pack, dataStart, 20))
-                    val delta = inflateRegion (dataStart + 20, rend)
-                    val (bt, bp) = resolveOff (oidToOff baseOid)
+                    val baseOid = rawToHex (slice (pack, dataStart, 20))
+                    val delta = inflateSized (dataStart + 20)
+                    val (bt, bp) = resolveOff active (oidToOff baseOid)
                   in (bt, applyDelta (bp, delta)) end
               | _ => raise Git ("pack: unknown object type " ^ Int.toString typ)
           end
@@ -399,8 +443,17 @@ struct
         val objs =
           List.map
             (fn off =>
-               let val (t, p) = resolveOff off
-               in (oidOfOff off, parseObject {typ = t, payload = p}) end)
+               let
+                 val (t, p) = resolveOff [] off
+                 val oid = oidOfOff off
+                 (* hash the raw bytes, not the parsed object, which may not
+                    keep every header *)
+                 val actual =
+                   Sha1.hexDigest (t ^ " " ^ Int.toString (String.size p) ^ "\000" ^ p)
+                 val () = if actual <> oid
+                          then raise Git ("pack: object does not hash to its idx oid " ^ oid)
+                          else ()
+               in (oid, parseObject {typ = t, payload = p}) end)
             ordered
       in
         { version = version, count = nObj, objs = objs }
@@ -413,7 +466,7 @@ struct
     fun version (p : pack) = #version p
   end
 
-  (* ---- index (dircache, v2) ---------------------------------------------- *)
+  (* ---- index (dircache, v2/v3) ------------------------------------------- *)
 
   structure Index =
   struct
@@ -437,17 +490,22 @@ struct
           let
             val mode = be32 s (pos + 24)
             val size = be32 s (pos + 36)
-            val id = rawToHex (String.substring (s, pos + 40, 20))
+            val id = rawToHex (slice (s, pos + 40, 20))
             val flags = be16 s (pos + 60)
             val nameLenField = flags mod 4096          (* low 12 bits *)
-            val nameStart = pos + 62
+            (* v3: the extended bit (0x4000) announces 16 more flag bits
+               before the name *)
+            val headLen =
+              if ver >= 3 andalso (flags div 16384) mod 2 = 1 then 64 else 62
+            val nameStart = pos + headLen
             val nameLen =
               if nameLenField < 4095 then nameLenField
               else findChar (s, #"\000", nameStart) - nameStart
-            val name = String.substring (s, nameStart, nameLen)
-            (* v2/v3 entries are padded so (62 + nameLen + 8) rounds down to a
-               multiple of 8 -- i.e. 1..8 NUL bytes, name kept NUL-terminated. *)
-            val b = 62 + nameLen + 8
+            val name = slice (s, nameStart, nameLen)
+            (* v2/v3 entries are padded so (headLen + nameLen + 8) rounds down
+               to a multiple of 8 -- i.e. 1..8 NUL bytes, name kept
+               NUL-terminated. *)
+            val b = headLen + nameLen + 8
             val entryLen = b - (b mod 8)
           in
             ({ path = name, id = id, mode = mode, size = size }, pos + entryLen)

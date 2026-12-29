@@ -103,6 +103,22 @@ struct
         (Git.hashObject headCommitObj,
          Git.hashObject (Git.decodeLoose (Git.encodeLoose headCommitObj)))
 
+    (* oid printed by `git hash-object -t tag` (git 2.51.2) for this payload *)
+    ; H.section "object: tag without a tagger line"
+    ; let
+        val raw = "object " ^ headCommit ^ "\ntype commit\ntag v0.99\n\nTest release\n"
+        val t = Git.parseTag raw
+      in
+        ( H.checkString "taggerless tag parses with empty tagger" ("", #tagger t)
+        ; H.checkString "taggerless tag payload round-trips" (raw, Git.payload (Git.Tag t))
+        ; H.checkString "taggerless tag hashes to git's oid"
+            ("4d1e3fce8b4e934d72218131fe302398a2133e90", Git.hashObject (Git.Tag t))
+        (* the documented limit: an empty tagger line reads as a missing one *)
+        ; H.checkString "empty tagger line is written back as no line"
+            (raw, Git.payload (Git.Tag (Git.parseTag
+               ("object " ^ headCommit ^ "\ntype commit\ntag v0.99\ntagger \n\nTest release\n")))) )
+      end
+
     ; H.section "object: malformed input is rejected"
     ; H.checkRaises "decodeLoose garbage" (fn () => Git.decodeLoose "not a git object")
     ; H.checkRaises "parseTree truncated" (fn () => Git.parseTree "100644 big.txt")
