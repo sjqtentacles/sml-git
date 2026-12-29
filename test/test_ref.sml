@@ -19,6 +19,21 @@ struct
     ; H.checkString "inline symref"
         ("sym:refs/heads/topic", refStr (Git.Ref.parse "ref: refs/heads/topic\n"))
 
+    ; H.section "ref: anything else is rejected"
+    ; List.app
+        (fn (name, s) => H.check name (raisesGit (fn () => Git.Ref.parse s)))
+        [ ("text", "not an oid\n"), ("empty file", ""), ("only whitespace", " \n")
+        , ("39 digits", String.substring (headCommit, 0, 39))
+        , ("41 digits", headCommit ^ "0"), ("not hex", "g" ^ String.extract (headCommit, 1, NONE))
+        , ("upper case", String.map Char.toUpper headCommit)
+        , ("two oids", headCommit ^ " " ^ headCommit)
+        , ("empty symref target", "ref: \n") ]
+    ; List.app
+        (fn (name, s) => H.check ("packed-refs: " ^ name)
+                           (raisesGit (fn () => Git.Ref.parsePacked s)))
+        [ ("malformed oid", "zz refs/x\n"), ("oid without a name", headCommit ^ "\n")
+        , ("second line malformed", headCommit ^ " refs/x\nzz refs/y\n") ]
+
     ; H.section "ref: packed-refs"
     ; let val pairs = Git.Ref.parsePacked (readFile (fixtures ^ "packed-refs"))
       in

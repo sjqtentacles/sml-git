@@ -46,7 +46,7 @@ struct
           ([bigV2Blob, noteBlob, helloBlob], List.map #id entries)
       (* every staged file is a regular non-exec blob: mode 0o100644 = 33188 *)
       ; H.checkIntList "modes" ([33188, 33188, 33188], List.map #mode entries)
-      ; H.checkIntList "sizes" ([32499, 11, 6], List.map #size entries)
+      ; H.checkIntList "sizes" ([32499, 11, 6], List.map (IntInf.toInt o #size) entries)
 
       ; H.section "index: version 3 extended flags"
       ; let val v3 = Git.Index.parse indexV3 handle _ => []
@@ -68,12 +68,18 @@ struct
           (raisesGit (fn () => Git.Index.parse (oneEntry ("\000\000\000\001", "\015\255", "abc"))))
       ; H.check "version field >= 2^31"
           (raisesGit (fn () => Git.Index.version "DIRC\255\255\255\255\000\000\000\000"))
-      ; H.checkIntList "largest size that fits"
-          ([2147483647], List.map #size (Git.Index.parse
-              (oneEntry ("\127\255\255\255", "\000\001", "a\000\000\000\000\000\000\000\000\000"))))
-      ; H.check "size >= 2^31"
-          (raisesGit (fn () => Git.Index.parse
-              (oneEntry ("\128\000\000\000", "\000\001", "a\000\000\000\000\000\000\000\000\000"))))
+
+      ; H.section "index: sizes use all 32 bits"
+      ; List.app
+          (fn (bytes, want) =>
+             H.checkString ("size " ^ want)
+               (want,
+                String.concatWith "," (List.map (IntInf.toString o #size)
+                  (Git.Index.parse
+                     (oneEntry (bytes, "\000\001", "a\000\000\000\000\000\000\000\000\000"))))
+                handle Git.Git m => "Git: " ^ m))
+          [ ("\127\255\255\255", "2147483647"), ("\128\000\000\000", "2147483648")
+          , ("\192\000\000\000", "3221225472"), ("\255\255\255\255", "4294967295") ]
       )
     end
 end

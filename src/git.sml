@@ -7,7 +7,8 @@
 
    Everything is byte-string in / byte-string out and deterministic. Integers
    stay small (MLton's default Int is 32-bit), so the binary readers reject any
-   value >= 2^31 with `Git` on both compilers; 64-bit packfile offsets (packs > 2 GiB) are explicitly
+   value >= 2^31 with `Git` on both compilers, except the index's file sizes,
+   which are IntInf; 64-bit packfile offsets (packs > 2 GiB) are explicitly
    rejected rather than silently overflowing. The one size field parsed from
    untrusted decimal ASCII (a loose object's header size) is parsed through
    arbitrary-precision IntInf and range-checked against the fixed 32-bit bound,
@@ -21,10 +22,10 @@ struct
   type treeEntry = { mode : string, name : string, id : string }
   type commit =
     { tree : string, parents : string list, author : string
-    , committer : string, message : string }
+    , committer : string, extra : (string * string) list, message : string }
   type tag =
     { object : string, typ : string, tag : string
-    , tagger : string, message : string }
+    , tagger : string, extra : (string * string) list, message : string }
 
   datatype obj =
       Blob of string
@@ -52,6 +53,9 @@ struct
     else
       byte s i * 16777216 + byte s (i + 1) * 65536
       + byte s (i + 2) * 256 + byte s (i + 3)
+  (* the whole unsigned 32-bit range *)
+  fun be32Large s i =
+    IntInf.fromInt (be16 s i) * 65536 + IntInf.fromInt (be16 s (i + 2))
 
   (* b << n, for byte-sized b; a result >= 2^31 raises `Git`. *)
   fun shl (b, n) =
@@ -72,6 +76,10 @@ struct
         SOME r => if String.size r = 20 then r else raise Git "oid must be 20 bytes"
       | NONE => raise Git ("malformed oid hex: " ^ id)
   val rawToHex = Base16.encode
+  fun isOid s =
+    String.size s = 40
+    andalso CharVector.all
+              (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) s
 
   (* ---- object framing / hashing ----------------------------------------- *)
 
@@ -80,22 +88,31 @@ struct
     | objectType (Commit _) = "commit"
     | objectType (Tag _)    = "tag"
 
+  (* A header line. As in git, each further line of the value starts with a
+     space, and an empty value leaves the key alone on the line. *)
+  fun headerLine (k, "") = k ^ "\n"
+    | headerLine (k, v) =
+        k ^ " " ^ String.translate (fn #"\n" => "\n " | c => String.str c) v ^ "\n"
+
   fun payload (Blob s) = s
     | payload (Tree entries) =
         String.concat
           (List.map
              (fn {mode, name, id} => mode ^ " " ^ name ^ "\000" ^ hexToRaw id)
              entries)
-    | payload (Commit {tree, parents, author, committer, message}) =
+    | payload (Commit {tree, parents, author, committer, extra, message}) =
         String.concat
           ([ "tree ", tree, "\n" ]
            @ List.map (fn p => "parent " ^ p ^ "\n") parents
-           @ [ "author ", author, "\n", "committer ", committer, "\n", "\n", message ])
-    | payload (Tag {object, typ, tag, tagger, message}) =
+           @ [ "author ", author, "\n", "committer ", committer, "\n" ]
+           @ List.map headerLine extra
+           @ [ "\n", message ])
+    | payload (Tag {object, typ, tag, tagger, extra, message}) =
         String.concat
-          [ "object ", object, "\n", "type ", typ, "\n", "tag ", tag, "\n"
-          , if tagger = "" then "" else "tagger " ^ tagger ^ "\n"
-          , "\n", message ]
+          ([ "object ", object, "\n", "type ", typ, "\n", "tag ", tag, "\n"
+           , if tagger = "" then "" else "tagger " ^ tagger ^ "\n" ]
+           @ List.map headerLine extra
+           @ [ "\n", message ])
 
   fun serialize obj =
     let val p = payload obj
@@ -148,55 +165,53 @@ struct
       | i => (String.substring (line, 0, i),
               String.substring (line, i + 1, String.size line - (i + 1)))
 
-  fun headerLines h = String.fields (fn c => c = #"\n") h
+  (* The headers in order. A line that starts with a space continues the header
+     before it; its text is kept after a "\n" in that header's value. *)
+  fun headers h =
+    let
+      fun step ("", acc) = acc
+        | step (line, acc) =
+            if String.sub (line, 0) <> #" " then
+              let val (k, v) = splitKV line in (k, [v]) :: acc end
+            else
+              case acc of
+                  (k, vs) :: rest => (k, String.extract (line, 1, NONE) :: vs) :: rest
+                | [] => []
+    in
+      List.foldl (fn ((k, vs), hs) => (k, String.concatWith "\n" (List.rev vs)) :: hs) []
+        (List.foldl step [] (String.fields (fn c => c = #"\n") h))
+    end
+
+  (* the value of the first header `key` ("" if none), and the other headers *)
+  fun take key hs =
+    let
+      fun go (_, []) = ("", hs)
+        | go (seen, (h as (k, v)) :: rest) =
+            if k = key then (v, List.revAppend (seen, rest)) else go (h :: seen, rest)
+    in go ([], hs) end
 
   fun parseCommit raw =
     let
       val (h, body) = splitHeaderBody raw
-      val tree = ref ""
-      val parents = ref ([] : string list)
-      val author = ref ""
-      val committer = ref ""
-      fun handleLine line =
-        if line = "" then ()
-        else if String.sub (line, 0) = #" " then ()  (* header continuation *)
-        else
-          let val (k, v) = splitKV line in
-            case k of
-                "tree" => tree := v
-              | "parent" => parents := v :: !parents
-              | "author" => author := v
-              | "committer" => committer := v
-              | _ => ()
-          end
-      val () = List.app handleLine (headerLines h)
+      val (tree, hs) = take "tree" (headers h)
+      val (author, hs) = take "author" hs
+      val (committer, hs) = take "committer" hs
+      val (parents, extra) = List.partition (fn (k, _) => k = "parent") hs
     in
-      { tree = !tree, parents = List.rev (!parents)
-      , author = !author, committer = !committer, message = body }
+      { tree = tree, parents = List.map #2 parents
+      , author = author, committer = committer, extra = extra, message = body }
     end
 
   fun parseTag raw =
     let
       val (h, body) = splitHeaderBody raw
-      val object = ref ""
-      val typ = ref ""
-      val tag = ref ""
-      val tagger = ref ""
-      fun handleLine line =
-        if line = "" then ()
-        else if String.sub (line, 0) = #" " then ()
-        else
-          let val (k, v) = splitKV line in
-            case k of
-                "object" => object := v
-              | "type" => typ := v
-              | "tag" => tag := v
-              | "tagger" => tagger := v
-              | _ => ()
-          end
-      val () = List.app handleLine (headerLines h)
+      val (object, hs) = take "object" (headers h)
+      val (typ, hs) = take "type" hs
+      val (tag, hs) = take "tag" hs
+      val (tagger, extra) = take "tagger" hs
     in
-      { object = !object, typ = !typ, tag = !tag, tagger = !tagger, message = body }
+      { object = object, typ = typ, tag = tag, tagger = tagger, extra = extra
+      , message = body }
     end
 
   fun parseObject {typ, payload = p} =
@@ -224,6 +239,12 @@ struct
          arbitrary-precision `IntInf` and range-check against the FIXED 32-bit
          signed range, rejecting anything out of range as a clean `Git` error --
          identically on both compilers. *)
+      (* git writes plain digits without leading zeros; any other spelling would
+         give an object whose oid is not that of these bytes *)
+      val () =
+        if sizeStr <> "" andalso CharVector.all Char.isDigit sizeStr
+           andalso (sizeStr = "0" orelse String.sub (sizeStr, 0) <> #"0")
+        then () else raise Git "object: malformed size"
       val size =
         case IntInf.fromString sizeStr of
             NONE => raise Git "object: malformed size"
@@ -470,7 +491,7 @@ struct
 
   structure Index =
   struct
-    type entry = { path : string, id : string, mode : int, size : int }
+    type entry = { path : string, id : string, mode : int, size : IntInf.int }
 
     fun version s =
       if String.size s < 12 orelse String.substring (s, 0, 4) <> "DIRC"
@@ -489,7 +510,7 @@ struct
         fun entryAt pos =
           let
             val mode = be32 s (pos + 24)
-            val size = be32 s (pos + 36)
+            val size = be32Large s (pos + 36)
             val id = rawToHex (slice (s, pos + 40, 20))
             val flags = be16 s (pos + 60)
             val nameLenField = flags mod 4096          (* low 12 bits *)
@@ -532,8 +553,12 @@ struct
     fun parse s =
       let val t = trim s in
         if String.isPrefix "ref:" t
-        then Symbolic (trim (String.extract (t, 4, NONE)))
-        else Direct t
+        then
+          case trim (String.extract (t, 4, NONE)) of
+              "" => raise Git "ref: empty symref target"
+            | target => Symbolic target
+        else if isOid t then Direct t
+        else raise Git "ref: neither a symref nor an oid"
       end
 
     fun parsePacked s =
@@ -545,10 +570,12 @@ struct
             then acc
             else
               case findChar (t, #" ", 0) of
-                  ~1 => acc
+                  ~1 => raise Git "packed-refs: line without a ref name"
                 | i =>
                     let
                       val oid = String.substring (t, 0, i)
+                      val () = if isOid oid then ()
+                               else raise Git "packed-refs: malformed oid"
                       val name = trim (String.extract (t, i + 1, NONE))
                     in (name, oid) :: acc end
           end
