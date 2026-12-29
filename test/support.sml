@@ -67,6 +67,11 @@ struct
     | objType (Git.Commit _) = "commit"
     | objType (Git.Tag _)    = "tag"
 
+  (* true only for the `Git` exception: a Subscript or Overflow escaping from
+     malformed input is a failure, not a rejection. *)
+  fun raisesGit thunk =
+    (ignore (thunk ()); false) handle Git.Git _ => true | _ => false
+
   fun optStr NONE = "NONE"
     | optStr (SOME _) = "SOME"
 end

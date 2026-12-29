@@ -40,7 +40,7 @@ sig
     { object : string                (* oid the tag points at *)
     , typ : string                   (* "commit" | "tree" | "blob" | "tag" *)
     , tag : string                   (* the tag name *)
-    , tagger : string
+    , tagger : string                (* "" when the tag has no tagger line; see parseTag *)
     , message : string }
 
   datatype obj =
@@ -74,7 +74,10 @@ sig
   val parseTree   : string -> treeEntry list
   (* Parse a raw commit payload. *)
   val parseCommit : string -> commit
-  (* Parse a raw tag payload. *)
+  (* Parse a raw tag payload. A missing tagger line (old tags have none) and an
+     empty one ("tagger " with no value, which git does not write) both give
+     tagger = "", and `payload` writes "" as no line at all. So a tag with an
+     empty tagger line does not re-serialise to the same bytes or oid. *)
   val parseTag    : string -> tag
 
   (* ---- packfiles --------------------------------------------------------- *)
@@ -87,11 +90,12 @@ sig
        bytes. The idx supplies each object's byte offset (used to bound the
        per-object zlib streams) and the authoritative oid list; ofs-deltas and
        ref-deltas are fully reconstructed against their base objects. Raises
-       `Git` on malformed input. *)
+       `Git` on malformed input, including when the pack and idx disagree on
+       the object count or an object does not hash to its idx oid. *)
     val parse   : { pack : string, idx : string } -> pack
 
     (* The fully-reconstructed objects as (oid, object) pairs, in pack order.
-       Each oid is recomputed with `hashObject` and equals git's oid. *)
+       Each oid has been checked against the SHA-1 of the reconstructed bytes. *)
     val objects : pack -> (string * obj) list
 
     (* Look up a single reconstructed object by its 40-hex oid. *)
@@ -109,9 +113,10 @@ sig
        (e.g. 33188 = 0o100644); size = file size in bytes. *)
     type entry = { path : string, id : string, mode : int, size : int }
 
-    (* Parse a v2 `.git/index` (dircache). Raises `Git` on malformed input. *)
+    (* Parse a v2 or v3 `.git/index` (dircache). Raises `Git` on malformed
+       input, and when a 32-bit field such as `size` is 2^31 or more. *)
     val parse   : string -> entry list
-    val version : string -> int      (* index format version (2/3/4) *)
+    val version : string -> int      (* the header's format version, unchecked *)
   end
 
   (* ---- refs -------------------------------------------------------------- *)
