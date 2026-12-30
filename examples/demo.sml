@@ -29,7 +29,7 @@ val () = line ("loose object    : " ^ headCommit)
 val commit = Git.decodeLoose (readFile (loosePath headCommit))
 val () =
   case commit of
-      Git.Commit {tree, parents, author, committer, message} =>
+      Git.Commit {tree, parents, author, message, ...} =>
         ( line ("  type          : " ^ Git.objectType commit)
         ; line ("  tree          : " ^ tree)
         ; line ("  parent        : " ^ String.concatWith ", " parents)

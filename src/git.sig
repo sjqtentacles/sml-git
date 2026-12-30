@@ -34,6 +34,7 @@ sig
     , parents : string list          (* 0 (root), 1 (normal) or >1 (merge) oids *)
     , author : string                (* the full "Name <email> <when>" line value *)
     , committer : string
+    , extra : (string * string) list (* any other headers; see parseCommit *)
     , message : string }             (* the commit message (everything after the blank line) *)
 
   type tag =
@@ -41,6 +42,7 @@ sig
     , typ : string                   (* "commit" | "tree" | "blob" | "tag" *)
     , tag : string                   (* the tag name *)
     , tagger : string                (* "" when the tag has no tagger line; see parseTag *)
+    , extra : (string * string) list (* any other headers; see parseCommit *)
     , message : string }
 
   datatype obj =
@@ -72,7 +74,11 @@ sig
   val parseObject : { typ : string, payload : string } -> obj
   (* Parse a raw tree payload into its entries. *)
   val parseTree   : string -> treeEntry list
-  (* Parse a raw commit payload. *)
+  (* Parse a raw commit payload. `extra` holds, in order, every header that has
+     no field of its own ("gpgsig", "encoding", "mergetag", ...) as (key, value).
+     The lines of a value that spans several are joined with "\n", without the
+     space that starts each continuation line. `payload` writes them back after
+     the committer, where git puts them, so a signed commit keeps its oid. *)
   val parseCommit : string -> commit
   (* Parse a raw tag payload. A missing tagger line (old tags have none) and an
      empty one ("tagger " with no value, which git does not write) both give
@@ -110,11 +116,12 @@ sig
   structure Index :
   sig
     (* path = repo-relative path; id = 40-hex oid; mode = raw 32-bit mode
-       (e.g. 33188 = 0o100644); size = file size in bytes. *)
-    type entry = { path : string, id : string, mode : int, size : int }
+       (e.g. 33188 = 0o100644); size = file size in bytes, which git stores
+       modulo 2^32. *)
+    type entry = { path : string, id : string, mode : int, size : IntInf.int }
 
     (* Parse a v2 or v3 `.git/index` (dircache). Raises `Git` on malformed
-       input, and when a 32-bit field such as `size` is 2^31 or more. *)
+       input. *)
     val parse   : string -> entry list
     val version : string -> int      (* the header's format version, unchecked *)
   end
@@ -124,15 +131,20 @@ sig
   structure Ref :
   sig
     datatype ref =
-        Direct of string             (* a 40-hex oid *)
+        Direct of string             (* an oid, see parse *)
       | Symbolic of string           (* a symref target, e.g. "refs/heads/main" *)
 
     (* Parse the contents of a single loose ref file (`refs/heads/main`,
-       `HEAD`, ...): either "ref: <target>" or a raw 40-hex oid. *)
+       `HEAD`, ...): either "ref: <target>" or a hex oid, with
+       surrounding whitespace ignored. As in git, whitespace and any text may
+       follow the oid, so FETCH_HEAD gives its first oid. The oid has 40 digits,
+       or 64 in a sha256 repository, and is returned in lower case. Raises `Git`
+       on anything else. *)
     val parse : string -> ref
 
     (* Parse a `packed-refs` file into (refname, oid) pairs. Comment lines and
-       peeled-tag ("^<oid>") lines are skipped. *)
+       peeled-tag ("^<oid>") lines are skipped. Raises `Git` on a line without
+       an oid (as for `parse`) and a name. *)
     val parsePacked : string -> (string * string) list
   end
 end

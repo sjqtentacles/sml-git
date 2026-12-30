@@ -14,6 +14,7 @@ struct
       , parents = [firstCommit]
       , author = author
       , committer = committer
+      , extra = []
       , message = "second commit: edit big.txt and add docs/note.txt\n" }
 
   val firstCommitObj =
@@ -22,6 +23,7 @@ struct
       , parents = []
       , author = author
       , committer = committer
+      , extra = []
       , message = "initial commit\n" }
 
   val tagObjVal =
@@ -30,6 +32,7 @@ struct
       , typ = "commit"
       , tag = "v1.0"
       , tagger = tagger
+      , extra = []
       , message = "release v1.0\n" }
 
   val headTreeObj =
@@ -118,6 +121,62 @@ struct
             (raw, Git.payload (Git.Tag (Git.parseTag
                ("object " ^ headCommit ^ "\ntype commit\ntag v0.99\ntagger \n\nTest release\n")))) )
       end
+
+    (* The oids in this section were printed by `git hash-object -t commit` (or
+       tag), git 2.51.2, for the same bytes. *)
+    ; H.section "object: headers without a field of their own"
+    ; let
+        val who = "A <a@x> 1700000000 +0000"
+        val sigText = "-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----"
+        val sigLines = "-----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n"
+        val start = "tree " ^ headTree ^ "\nauthor " ^ who ^ "\ncommitter " ^ who ^ "\n"
+        val signed = start ^ "gpgsig " ^ sigLines ^ "\nmsg\n"
+        val merge = String.concat
+          [ "tree ", headTree, "\nparent ", headCommit, "\nparent ", firstCommit
+          , "\nauthor ", who, "\ncommitter ", who, "\n"
+          , "mergetag object ", headCommit, "\n type commit\n tag v1.0\n tagger ", who
+          , "\n \n release\n ", sigLines
+          , "encoding ISO-8859-1\nHG:extra a:b  c\n"
+          , "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n  indented\n "
+          , "-----END PGP SIGNATURE-----\n \n", "\nmerge\n\nbody\n" ]
+        val noValue = start ^ "flag\n\nmsg\n"
+        val signedTag = "object " ^ headCommit ^ "\ntype commit\ntag v2\ntagger " ^ who
+                        ^ "\ngpgsig-sha256 " ^ sigLines ^ "\nrelease\n"
+        fun same name (typ, raw, oid) =
+          let val obj = Git.parseObject {typ = typ, payload = raw}
+          in H.checkString (name ^ ": payload round-trips") (raw, Git.payload obj);
+             H.checkString (name ^ ": git's oid") (oid, Git.hashObject obj)
+          end
+        val c = Git.parseCommit signed
+        val m = Git.parseCommit merge
+      in
+        same "signed commit" ("commit", signed, "cbc790c8f339d58408c0d61f4824bc49f92a659e");
+        same "merge of a signed tag" ("commit", merge, "82806b21f3265dc058b14d8c63801ce33f6d4757");
+        same "header without a value" ("commit", noValue, "688d03e7f5ef60dedfcce1b5ee49f35435ae220c");
+        same "tag with a sha256 signature" ("tag", signedTag, "06d01462bea617b603677b25764980429205238d");
+        H.checkStringList "extra keys, in order"
+          (["mergetag", "encoding", "HG:extra", "gpgsig"], List.map #1 (#extra m));
+        H.checkStringList "signature value without the leading spaces"
+          ([sigText], List.map #2 (#extra c));
+        H.checkStringList "parents are not extra" ([headCommit, firstCommit], #parents m);
+        H.checkString "message after the headers" ("merge\n\nbody\n", #message m);
+        H.checkEq "decodeLoose (encodeLoose signed commit)"
+          (Git.Commit c, Git.decodeLoose (Git.encodeLoose (Git.Commit c)));
+        H.checkInt "an ordinary commit has none"
+          (0, List.length (#extra (Git.parseCommit (Git.payload headCommitObj))))
+      end
+
+    ; H.section "object: loose header size has one spelling"
+    ; List.app
+        (fn s => H.check ("size \"" ^ s ^ "\" -> Git")
+                   (raisesGit (fn () =>
+                      Git.decodeLoose (Zlib.deflateZlib {level = 6} ("blob " ^ s ^ "\000hello\n")))))
+        ["06", "6abc", "+6", " 6", "6 ", "~6", ""]
+    ; H.check "size 00 of an empty blob -> Git"
+        (raisesGit (fn () => Git.decodeLoose (Zlib.deflateZlib {level = 6} "blob 00\000")))
+    ; H.checkEq "size 0" (Git.Blob "", Git.decodeLoose (Zlib.deflateZlib {level = 6} "blob 0\000"))
+    ; H.checkEq "size 10"
+        (Git.Blob "0123456789", Git.decodeLoose (Zlib.deflateZlib {level = 6} "blob 10\0000123456789"))
 
     ; H.section "object: malformed input is rejected"
     ; H.checkRaises "decodeLoose garbage" (fn () => Git.decodeLoose "not a git object")
